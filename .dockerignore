@@ -13,6 +13,7 @@ __pycache__
 data/demo_target/*
 data/uploads/*
 data/reports/*
+data/spool/*
 !data/**/.gitkeep
 
 # 本地临时产物

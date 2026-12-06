@@ -1,117 +1,115 @@
-# 完工报告：大小写不敏感共享盘的 Linux TAR 恢复台
+# 完工报告（第二轮：流式低内存 + 并发不阻塞 + 失败清理）
 
-> 对应需求：用 Flask 做恢复页，上传 TAR 还原到本地演示目录，由应用按不区分
-> 大小写判重；支持目录 / 普通文件 / 指向归档内普通文件的相对符号链接；同名
-> 目录合用，其他撞名另找位置；大小写不同的归档文件全部保留、目标旧文件照留；
-> 链接跟随目标新路径；网页列出备份路径与实际落盘路径；链接目标不明或写入失败
-> 整批不生效；Docker Compose 启动并附带撞名与跨目录链接样包；自测撞名恢复与
-> 恢复失败。
+> 对应本轮需求：恢复大备份时不再把解压正文整体留在内存；单次恢复处理正文的
+> 峰值内存与单文件大小、整包解压大小无关；大包还在校验归档时，另一页上传的
+> 小包能先恢复完；写盘按当时盘上路径做不区分大小写判重；归档内大小写不同的
+> 文件全部保留；规范化后相同归档路径取最后一条；相对链接指向原目标文件的实际
+> 落点；读归档 / 写目标盘 / 校验落盘内容出错时撤销本批新增、清掉临时文件、
+> 盘上旧文件照留；保留现有归档格式与全部限额；Docker Compose 启动并从上传页
+> 验证、在报告中查看落点；交付前核对改动并实测内存、并发交错、失败清理。
 
-## 一、实现内容
+## 一、问题与方案概述
 
-### 1. 核心引擎 `app/engine.py`（纯标准库，569 行）
+上一版在 `read_tar()` 里把每个普通文件的正文 `read()` 进内存（`ArchiveEntry.data:
+bytes`），并用一把 `flock` 把“读归档 + 规划 + 写盘”整段串行化。后果：
 
-- **CI 判重索引**：以相对 POSIX 路径的 `casefold()` 为判重键。规划前
-  `scan_target()` 递归扫描演示目录现有内容（符号链接按链接本身登记、不跟随），
-  建立 `CI键 -> 实际路径/类型/来源(target|batch)` 索引。
-- **两阶段还原**：
-  1. `build_plan()` 纯规划、零写入：补齐缺失祖先目录节点，按
-     `(路径深度, 路径字典序)` 排序（祖先先行、结果与 TAR 成员顺序无关、可复现），
-     逐条计算实际路径与处置；
-  2. `apply_plan()` 带操作日志写入并 `_verify()` 逐文件比对字节、逐链接比对
-     `readlink`；失败逆序回滚。
-- **撞名规则**：
-  - CI 未命中 → 按归档原路径（保留原大小写）直接落盘；
-  - CI 命中且双方都是目录 → `merge-dir`，映射到已存在目录的实际路径，子项前缀
-    用“父条目实际路径 + 自身原名”重拼（`docs/notes.txt` → `Docs/notes.txt`）；
-  - 其余撞名（文件撞文件/目录、链接撞任意条目、目录撞非目录）→ `relocate`，
-    在同一父目录找 `<主干>.restored-<n><扩展名>`，n 从 1 递增且 CI 键必须空闲；
-    候选编号同时避开目标旧文件与本批已规划条目（同批大小写变体互相占位）。
-- **链接重写**：规划第二遍对每个符号链接用
-  `resolve_link_target(链接所在归档目录, linkname)` 词法解析（拒绝绝对路径、
-  盘符、NUL、`..` 逃逸），目标必须是归档内 `kind=file` 条目；新链接串为
-  `os.path.relpath(目标实际路径, 链接实际所在目录)`。例如
-  `links/to_notes -> ../docs/notes.txt` 在 `docs` 合入已有 `Docs/` 后改写为
-  `../Docs/notes.txt`；`bin/show_config -> ../data/config.json` 在 `data`
-  合入已有大写 `DATA/` 后改写为 `../DATA/config.json`。
-- **事务与回滚**：文件走“同目录临时文件 + fsync + `os.rename`”原子落盘并带
-  防覆盖闸门；符号链接 `os.symlink`；日志记录 `dir/file/symlink` 与相对路径，
-  失败时逆序删除链接/文件、对新建目录 `rmdir`（仅空目录）。回滚本身出错升级为
-  `RollbackError`。`PlanError`（规划失败，未写盘）与 `ApplyError`（写入失败，
-  已回滚）区分阶段；顶层 `restore_tar()` 统一抛出 `RestoreError` 子类。
-- **并发**：同一目标目录用 `fcntl.flock` 锁文件
-  （`<target父目录>/.<target名>.restore.lock`，在演示盘之外）串行化，
-  gunicorn 多 worker / 并发上传不会交错。
+- 大包正文按总量常驻进程内存（受 128 MiB 上限保护，但内存随体积线性增长）；
+- 一个大包持锁期间，其他所有上传（哪怕是小包）都得排队等它读完、写完。
 
-### 2. TAR 安全读取 `app/tararchive.py`
+本轮把数据通路整体改为**流式**，并把锁的粒度收敛到“提交阶段”：
 
-- `tarfile.open(mode="r:*")` 支持 `.tar/.tar.gz/.tgz`；不使用 `extractall`，
-  内容读入内存。
-- 拒绝绝对路径、`..` 逃逸、NUL、Windows 盘符、超长组件；类型白名单仅
-  目录 / 普通文件 / 符号链接；硬链接、字符/块设备、FIFO 直接报错；
-  单文件 32 MiB、总量 128 MiB、成员 10000 上限；同路径重复成员以后者为准。
+| 维度 | 上一版 | 本版 |
+| --- | --- | --- |
+| 归档正文 | 全部 `read()` 进 `bytes` 常驻内存 | 64 KiB 分块从 tar 流写入**每任务私有暂存目录**，内存只留一个分块 |
+| 写盘 | 内存 bytes 一次写临时文件 | 从暂存文件分块拷贝到目标盘临时文件 + fsync + 同盘原子改名 |
+| 落盘校验 | `read_bytes()` 整体比对 | 两侧分块 **sha256** 流式比对（落盘文件 vs 暂存原文），不读进内存 |
+| 锁范围 | 读档 + 规划 + 写盘整段持锁 | **读档/暂存在锁外并行**；仅扫描+规划+写盘+校验的提交阶段持 `flock` |
+| 判重时机 | 持锁后扫描（不变） | 持锁瞬间**重新扫描盘上现状**再规划，按“当时盘上的路径”判重 |
+| 失败清理 | 逆序回滚本批 | 逆序回滚本批 + **清扫本应用前缀临时文件** + 暂存目录整体删除；旧文件不动 |
 
-### 3. Flask 网页 `app/web.py` + 模板 + `app/static/styles.css`
+归档格式（普通文件 / 目录 / 相对符号链接三类）与限额（单文件 32 MiB、
+总量 128 MiB、成员 10000、路径组件 255）**完全不变**。
 
-- `GET /`：上传表单（点击/拖拽、文件名预览、提交禁用）、演示目标盘当前目录树、
-  演示旧文件种子/清空按钮（POST + flash + PRG）、最近报告列表、规则说明。
-- `POST /restore`：校验字段与扩展名 → 随机名暂存 `data/uploads/` → 调用引擎 →
-  成功渲染 `result.html`（8 张统计卡 + **备份路径/类型/处置/实际落盘路径/
-  链接新旧指向/撞名对象/说明** 主表 + 还原后目录树），失败渲染 `error.html`
-  （422，标明 plan/apply/rollback 阶段与原因）；报告以 JSON 持久化到
-  `data/reports/<id>.json`。
-- `GET /reports/<id>` 回看报告（失败报告渲染错误页，422）；`GET /healthz`
-  返回目标路径；上传超 256 MiB 返回 413 页面。
-- 配置全部走环境变量（`app/config.py`），默认目标 `<仓库>/data/demo_target`。
-- 另有 `app/cli.py`（`seed/reset/restore [--json] [--tree]`）与
-  `app/wsgi.py`（gunicorn 入口 `app.wsgi:application`）。
+## 二、实现内容
 
-### 4. 部署与样包
+### 1. `app/tararchive.py`：流式安全读取（重写）
 
-- `Dockerfile`（`python:3.11-slim` + 固定 `Flask==3.0.3`/`gunicorn==23.0.0`，
-  构建时生成样包，EXPOSE 8000）、`docker-compose.yml`（`web` 服务带端口映射、
-  环境变量、`./data:/app/data` bind mount、healthcheck；`selftest` 一次性
-  profile 服务 `docker compose run --rm selftest`）、`docker-entrypoint.sh`
-  （启动前幂等种子 4 个旧文件再 `exec gunicorn`）、`.dockerignore`、
-  `.gitignore`、`requirements.txt`、`Makefile`、中文 `README.md`。
-- `samples/make_samples.py` 确定性生成（固定 mtime/uid）三个样包，已随仓库
-  附带生成好的 `.tar`：
-  - `case-collision.tar`（14 条）：`Report.txt`/`report.txt` 两个大小写变体 +
-    目标种子 `REPORT.TXT` 三方撞名；归档内 `Docs/` 与 `docs/` 大小写同名目录，
-    且目标已有 `Docs/` 与大写 `DATA/`；3 条跨目录相对链接
-    （`links/to_guide -> ../Docs/guide.txt`、
-    `links/to_notes -> ../docs/notes.txt`、
-    `bin/show_config -> ../data/config.json`）。
-  - `crossdir-links.tar`（13 条）：`pages/`、`deep/links/`、根链接指向
-    `assets/`、`deep/nested/` 普通文件的 4 条跨目录链接（含二进制内容校验）。
-  - `bad-link.tar`：`links/broken_missing -> ../does-not-exist.txt`（目标
-    缺失）、`/etc/passwd` 绝对链接、`../../../../etc/hostname` 逃逸链接，
-    用于验证规划失败、整批不生效。
-- 种子旧文件 `app/seed.py:LEGACY_FILES`：`REPORT.TXT`、`Docs/old-note.txt`、
-  `DATA/legacy.txt`、`OLD-README.md`，内容带 `LEGACY-MARKER` 便于断言。
+- 新增 `ArchiveReader`（上下文管理器）。构造时 `tempfile.mkdtemp` 建一个
+  权限 0700 的**全新空私有暂存目录**（根目录由 `SPOOL_DIR` 指定，默认
+  `data/spool`），逐成员流式读取：
+  - 普通文件：`extractfile()` 后按 `STREAM_CHUNK=64 KiB` 分块写到暂存目录里
+    的不透明随机名文件（`<uuid>.spool`），归档描述 `ArchiveEntry` 只保留
+    元数据（规范化路径、类型、大小、`spool_name`、链接串），**不再持有正文**；
+  - 单文件 / 总量 / 成员数限额在分块循环里**累计校验**，超限立即中止；
+  - 目录、符号链接仅记录元数据；硬链接 / 设备 / FIFO / 未知类型照旧拒绝；
+  - 路径规范化、防逃逸、NUL/盘符拒绝、`resolve_link_target` 等安全规则原样保留。
+- **规范化后相同路径取最后一条**：后出现的成员覆盖索引项，前一条普通文件的
+  暂存正文立即 `unlink` 回收并从 `total_bytes` 扣除。
+- `ArchiveReader.close()` / 上下文退出用 `shutil.rmtree` 整体删除暂存目录；
+  构造阶段（读档）即失败时，构造器内部先自清再抛错，调用方拿不到对象也不泄漏。
+- 对外暴露 `stream_tar(path, spool_dir=...)`、`reader.entries`、
+  `reader.get(path)`、`reader.open(entry)`（返回暂存正文的二进制只读流）、
+  `reader.spool_path(entry)`。`read_tar()` 旧接口已移除。
+- 保留一个默认 `None` 的模块级 `TEST_MEMBER_HOOK`，仅供自测制造“仍在读档
+  阶段”的并发窗口，不参与任何业务逻辑。
 
-### 5. 自测 `scripts/selftest.py`（498 行，116 项断言）
+### 2. `app/engine.py`：流式写盘、哈希校验、锁粒度收敛、失败清扫
 
-8 个测试组：路径安全单元；撞名恢复+目录合用+链接重写（引擎，含内容/旧文件/
-链接跟随/CI 唯一性/二次重复还原）；跨目录链接包；坏链接原子失败（前后目录
-快照比对）；注入写入故障的回滚（在 `dir/c.txt` 前抛错，断言零残留）；
-非 root 下对只读目录的真实 `EACCES` 失败；Flask test-client 全路由
-（healthz/首页/种子/上传成功/结果关键映射/报告回看/坏链接 422 且目标不变/
-失败报告持久化/非 TAR/缺字段/重置）；CLI `--json` 与 seed。
+- `PlannedEntry.source` 改为引用无正文的 `ArchiveEntry`；`build_plan()` 的
+  CI 判重、目录合用、撞名改位（`.restored-<n>`）、链接重写逻辑与排序规则
+  （深度 + 字典序，祖先先行）**保持不变**，因此归档语义、报告落点与上一版
+  完全一致。
+- `_write_file()`：从 `reader.open(entry)` 分块（`COPY_CHUNK=64 KiB`）拷贝到
+  目标盘同目录临时文件 `.restore-tmp-<name>.<pid>-<uuid>`，边写边算 sha256、
+  `flush + fsync`，再 `os.rename` 同盘原子落盘。暂存目录与目标盘可能跨文件
+  系统，故不使用跨设备 rename/link。内存任一刻只驻留一个分块。
+- `_verify()`：提交前对每个落盘普通文件分块算 sha256，先与写入时算出的
+  暂存原文哈希比、再直接对暂存原文分块算哈希复比，同时校验大小；符号链接
+  比对 `readlink`，目录校验类型。全程不把文件读进内存。
+- `sweep_tmp_files(root)`：只删除文件名以固定前缀 `.restore-tmp-` 开头的
+  普通文件/符号链接，目录与其他任何文件一律不碰；提交前调用一次清历史残留，
+  失败回滚后再调一次。
+- **锁粒度**：`restore_tar()` 先在锁外 `stream_tar()`（解压/校验/暂存），
+  进入 `restore_lock()` 后才 `build_plan()`（内部 `scan_target()` 重扫盘上
+  现状）+ `apply_plan()`。因此多个恢复可同时读各自的包；同一目标盘的提交仍由
+  `fcntl.flock` 严格串行，CI 索引基于持锁瞬间的盘上现状，不会交错误判。
+- 失败路径：`PlanError`（读档/规划，未写盘）、`ApplyError`（写盘/校验，已
+  逆序回滚 + 清扫临时文件）、`RollbackError`（回滚本身也出错）三阶段区分；
+  `finally` 里 `reader.close()` 保证暂存目录无论成败都删除；兜底再扫一次
+  临时文件。目标盘旧文件从不被覆盖或删除（防覆盖闸门 + 回滚只删本批日志项）。
 
-## 二、实测结果（本环境真实执行）
+### 3. 配置 / 网页 / 部署
 
-> 本沙箱**没有 docker / docker-compose / podman 二进制，也没有
-> `/var/run/docker.sock`，进程 `CapEff=0`**，因此无法在此实际 `docker compose
-> up`。为验证应用本身，我用 PyPI 引导的隔离虚拟环境
-> `/tmp/ci-venv`（Python 3.11.2 + Flask 3.0.3 + gunicorn 23.0.0，与
-> `requirements.txt` / Dockerfile 同版本）完成了以下全部实测；Docker 侧仅做
-> 了 YAML 解析、脚本语法与入口逻辑的等价验证（见“未完成项”）。
+- `app/config.py` 新增 `SPOOL_DIR`（默认 `$DATA_DIR/spool`），`ensure_dirs()`
+  一并创建；`app/web.py` 把 `settings.spool_dir` 透传给 `restore_tar()`，
+  上传暂存文件处理后即删的逻辑不变。
+- 报告 `counts` 额外记录 `spool_total_bytes`（本批流式暂存的正文总量），
+  报告 JSON 结构、结果页/错误页/报告回看路由与中文文案保持兼容。
+- Docker：`Dockerfile`、`docker-compose.yml`、`docker-entrypoint.sh` 无需改动
+  ——`SPOOL_DIR` 默认落在已 bind mount 的 `./data` 下；`.gitignore` /
+  `.dockerignore` 增加 `data/spool/*`，并新增 `data/spool/.gitkeep`。
+- 归档格式与限额常量保持原值；`samples/` 三个样包与生成器不变。
 
-### 1. 自动化自测
+### 4. 自测与基准
 
-命令：`/tmp/ci-venv/bin/python -I scripts/selftest.py`（退出码 0，最终一次
-完整日志 `/tmp/final-selftest.log`）：
+- `scripts/selftest.py` 适配流式 API，断言数由 116 增至 **153**，新增 4 组：
+  流式读取内存与暂存清理、跨进程并发交错、失败清理（回滚+临时文件+暂存）、
+  重复成员取最后一条与流式限额。
+- 新增 `scripts/memory_bench.py`：对 1 MiB / 16 MiB / 64 MiB / 120 MiB 单文件
+  及 120 MiB/8 文件五档，用 tracemalloc 与进程 RSS 双指标量化正文内存，并
+  断言最大档与最小档的 Python 堆增量极差 < 4 MiB、暂存零残留。
+
+## 三、实测结果（本环境真实执行）
+
+> 本沙箱**无 docker / docker-compose / podman，也无 docker.sock**
+> （`CapEff=0`），无法实际 `docker compose up`。与上一轮相同，用 PyPI 引导的
+> 隔离依赖目录（Flask 3.0.3 + gunicorn 23.0.0，与 `requirements.txt` /
+> Dockerfile 同版本）+ 与 Docker CMD 完全相同的 gunicorn 命令完成等价实测；
+> compose YAML 经 PyYAML 解析、入口脚本经 `bash -n` 校验。
+
+### 1. 自动化自测：153 项全部通过
+
+命令 `PYTHONPATH=/tmp/pylibs python3 scripts/selftest.py`（退出码 0），12 个组：
 
 ```
 --- 路径安全单元 ---
@@ -120,140 +118,137 @@
 --- 坏链接整批失败（引擎） ---
 --- 写入失败注入回滚（引擎） ---
 --- 只读目录真实权限失败 ---
+--- 流式读取内存与暂存清理 ---
+--- 并发交错：小包不被大包阻塞 ---
+--- 失败清理：回滚+临时文件+暂存 ---
+--- 重复成员取最后一条与流式限额 ---
 --- Flask 网页端到端 ---
 --- CLI 入口 ---
-================================================================
-自测结果：通过 116 项，失败 0 项
-🎉 全部自测通过
+自测结果：通过 153 项，失败 0 项
 ```
 
-其中关键断言实测通过，例如：
+原有撞名 / 目录合用 / 链接重写 / 坏链接原子失败 / 注入故障回滚 / 只读目录
+EACCES / Flask 全路由 / CLI 等断言在流式重构后**全部仍然通过**，证明归档
+语义与落点零回归。
 
-- 种子 4 个旧文件后还原 `case-collision.tar`：
-  `条目 14（文件 6 / 目录 5 / 符号链接 3）；直接落盘 9，目录合用 3，
-  撞名改位 2，链接重写 3；耗时 16 ms`。
-- 实际映射（CLI 表格原文）：
+### 2. 不同解压体积的正文内存占用（核心指标）
 
-  | 备份路径 | 处置 | 实际落盘 / 新链接 |
-  | --- | --- | --- |
-  | `Docs` | 同名目录合用 | `Docs`（命中目标已有目录） |
-  | `data` | 同名目录合用 | `DATA`（目标已有大写目录） |
-  | `docs` | 同名目录合用 | `Docs` |
-  | `Report.txt` | 撞名改位 | `Report.restored-1.txt` |
-  | `report.txt` | 撞名改位 | `report.restored-2.txt` |
-  | `Docs/guide.txt` | 直接落盘 | `Docs/guide.txt` |
-  | `docs/notes.txt` | 直接落盘 | `Docs/notes.txt` |
-  | `data/config.json` | 直接落盘 | `DATA/config.json` |
-  | `links/to_guide` | 链接已重指 | `links/to_guide -> ../Docs/guide.txt` |
-  | `links/to_notes` | 链接已重指 | `links/to_notes -> ../Docs/notes.txt` |
-  | `bin/show_config` | 链接已重指 | `bin/show_config -> ../DATA/config.json` |
+`scripts/memory_bench.py` 实测（tracemalloc Python 堆增量 + ru_maxrss）：
 
-- 落盘后 `readlink` 与跟随验证：三条链接 `os.path.exists` 均为 True，
-  `realpath` 分别解析到 `Docs/notes.txt`、`Docs/guide.txt`、
-  `DATA/config.json`；经链接读到的内容与归档字节一致（含 JSON 中
-  `expect_actual=DATA/config.json`）。
-- 目标旧文件 `REPORT.TXT` / `Docs/old-note.txt` / `DATA/legacy.txt` /
-  `OLD-README.md` 内容中的 `LEGACY-MARKER` 全部仍在；磁盘上三方大小写变体
-  同时存在：`REPORT.TXT`、`Report.restored-1.txt`、`report.restored-2.txt`。
-- 对同一目标第二次上传同一包：第一批产物进入 CI 索引，第二次的两个文件
-  分别改位到 `Report.restored-3.txt`、`report.restored-4.txt`，第一次产物
-  与种子文件内容不变（自测与 HTTP 各复现一次）。
-- `bad-link.tar` CLI：退出码 2，输出
-  `还原失败（阶段=plan，整批未生效）：符号链接 'links/broken_missing' 的目标
-  '../does-not-exist.txt' 解析为归档内路径 'does-not-exist.txt'，但它不是归档
-  中的普通文件`；失败后目标目录 `find` 只剩 4 个种子条目，`ok.txt`、`links/`
-  均不存在。
-- 注入故障（在 `dir/c.txt` 写入前抛 `RuntimeError`）：抛出 `ApplyError`
-  （stage=apply），回滚后 `root.rglob("*") == []`，先写的 `a.txt` 与
-  `dir/b.txt`、新建 `dir/` 全部清除。
-- 只读目录（`chmod 0555`，非 root）：真实 `PermissionError` 被包装为
-  `ApplyError: 创建目录失败 .../assets: [Errno 13] ...`，无残留；root 下该用例
-  自动跳过。
-- Flask test-client：`/healthz` 200；`GET /` 200 含上传表单；种子后首页含
-  `REPORT.TXT`；上传主样包 200 且 HTML 含全部关键映射/处置文案；报告 JSON
-  落盘并可经 `/reports/<id>` 回看；坏链接上传 422 且前后目标文件快照一致；
-  失败报告也持久化、回看渲染错误页；非 TAR 与缺字段均 422；重置后目录为空。
+| 档位 | 解压体积 | 文件数 | Python 堆增量 | RSS 增量 | 耗时 | 暂存残留 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 单文件 | 1 MiB | 1 | 75.2 KiB | 640 KiB | 0.03s | 0 |
+| 单文件 | 16 MiB | 1 | 4.1 KiB | 128 KiB | 0.29s | 0 |
+| 单文件 | 64 MiB | 1 | 4.1 KiB | 0 KiB | 1.17s | 0 |
+| 单文件 | 120 MiB | 1 | 4.0 KiB | 0 KiB | 2.14s | 0 |
+| 多文件 | 120 MiB | 8 | 7.3 KiB | 0 KiB | 2.25s | 0 |
 
-### 2. 真实 HTTP + gunicorn（与 Docker CMD 同款命令）
+**Python 堆增量区间 4.0–75.2 KiB，极差仅约 0.07 MiB，与解压体积（1→120 MiB，
+120 倍差距）完全无关**；峰值正文驻留就是一个 64 KiB 分块。处理完 80 MiB 真实
+HTTP 上传后，gunicorn worker 进程 RSS 仍只有约 31 MiB（`ps` 实测
+31600/31892 KiB），没有随正文膨胀。每档结束暂存目录均零残留。
 
-在 `/workspace` 下用 `/tmp/ci-venv/bin/gunicorn -w 2 -b 127.0.0.1:8000
-app.wsgi:application` 启动（日志 `/tmp/gunicorn-error.log` 显示 2 worker
-正常 Booting），`curl` 实测：
+### 3. 真实 HTTP + gunicorn（2 worker，与 Docker CMD 同款）
+
+`python3 -m gunicorn -w 2 -b 127.0.0.1:8000 ... app.wsgi:application` 启动，
+两个 worker 正常 Booting，`/healthz` 200。curl 实测：
+
+- 种子 → 上传 `case-collision.tar`：200，结果页含全部关键映射
+  （`Docs/notes.txt`、`DATA/config.json`、`Report.restored-1.txt`、
+  `report.restored-2.txt`、`../Docs/notes.txt`、`../DATA/config.json`、
+  “撞名改位/同名目录合用/链接已重指/还原完成，整批已提交”）。
+- 落盘树核对：`REPORT.TXT`（旧）、`Report.restored-1.txt`、
+  `report.restored-2.txt` 三类大小写变体共存；三条链接 `readlink` 分别为
+  `../Docs/guide.txt`、`../Docs/notes.txt`、`../DATA/config.json`，经链接
+  `read_text` / JSON 解析读到的内容与归档字节一致；旧文件 `LEGACY-MARKER` 全在。
+- 报告固定链接 `/reports/<id>` 200 且含落点表；`bad-link.tar` 返回 422，
+  页面含“整批未生效”与 broken_missing 原因，**失败前后 `find` 目标盘完全一致**，
+  spool/uploads 无残留。
+- 非 tar、缺字段均 422；静态 CSS 200；截断损坏 tar 返回 422（TAR 解析失败），
+  目标盘与暂存目录均无残留。
+
+### 4. 同名上传交错（并发，核心需求）
+
+构造 80 MiB 大包（5×16 MiB，均在限额内）与一个和种子 `REPORT.TXT` CI 撞名的
+小包，对 2-worker 服务**同时 POST**，curl 计时：
 
 ```
-GET  /healthz                              -> 200
-GET  /                                      -> 200, 8077 bytes（含样包名与两个面板）
-POST /restore (case-collision.tar, multipart) -> 200, 17674 bytes
-       结果页含：Docs/notes.txt、DATA/config.json、Report.restored-1.txt、
-       report.restored-2.txt、../Docs/notes.txt、../DATA/config.json、
-       “撞名改位”“同名目录合用”“链接已重指”“还原完成，整批已提交”
-POST /restore (bad-link.tar)                 -> 422, 2839 bytes
-       页面含“还原失败，整批未生效”及 broken_missing 的完整原因（HTML 转义正确）
-GET  /static/styles.css                     -> 200, 11842 bytes
-GET  /reports/<committed-id>                -> 200
-第二次 POST 同一主样包                       -> 200，新映射 Report.restored-3 /
-       report.restored-4（跨 worker flock + 磁盘扫描索引生效）
+BIG   status=200 time=2.478s
+SMALL status=200 time=0.012s      # 小包在大包处理期间率先恢复完
 ```
 
-实测后宿主机 `data/demo_target` 的落盘树与上文映射表完全一致
-（`DATA/{config.json,legacy.txt}`、`Docs/{guide,notes,old-note}.txt`、
-`Report.restored-1.txt`、`report.restored-2.txt`、`bin/show_config`、
-`links/{to_guide,to_notes}` 等），`data/reports/` 留下成功/失败两份 JSON。
-**交付前已停止该服务器并清空 `data/demo_target`、`data/reports`、
-`data/uploads` 运行期内容（保留 `.gitkeep`），恢复到干净交付状态。**
+- 小包 0.012s 完成、大包 2.48s 完成——大包读档/暂存发生在锁外，不阻塞另一页
+  小包先拿到提交锁恢复完。
+- 自测里的跨进程版进一步用门闸把大包子进程**精确停在读档阶段（尚未持提交锁、
+  未写目标盘）**，此时主进程小包 0.01s 内提交，落点 `report.restored-1.txt`
+  （按当时盘上 `REPORT.TXT` 做 CI 判重改位），放行后大包 5 个 16 MiB 文件完整
+  落盘；同进程多线程场景另验证提交仍被 `flock` 严格串行、无交错
+  （顺序 `alpha-in-commit → alpha-committed → beta-in-commit → beta-committed`）。
+- 并发结束后旧文件、小包、大包三类内容同时保留，spool/uploads/目标盘均无
+  `.restore-tmp-*` 残留。
 
-### 3. 部署相关静态/等价验证
+### 5. 失败清理（读档 / 写盘 / 校验落盘内容三类错误）
 
-- `docker-compose.yml` 经 PyYAML 解析成功：服务 `web`（端口 `8000:8000`）、
-  `selftest`（profiles `['test']`），healthcheck 命令结构正确。
-- `docker-entrypoint.sh` 通过 `bash -n` 语法检查；用临时 `python` 软链模拟
-  镜像内 `python` 环境执行 `RESTORE_ROOT=/tmp/ep-demo docker-entrypoint.sh
-  python -c ...`：入口先写入 4 个种子文件，再 `exec` 业务命令并输出
-  `ENTRYPOINT_EXEC_OK True True`，退出码 0。
-- 全部 Python 模块在 venv 与系统 Python 下 `compileall` 通过；
+- **读归档出错**（截断 tar、超单文件上限、坏链接）：422/PlanError，目标盘
+  前后快照一致，构造器自清暂存目录，SPOOL_DIR 无残留。
+- **写盘出错**（在 `dir/c.txt` 前注入 RuntimeError；只读目录真实 EACCES）：
+  包装为 ApplyError（stage=apply），逆序回滚后 `rglob("*")==[]`，先写的
+  `a.txt`、`dir/b.txt` 与新建 `dir/` 全部清除。
+- **校验落盘内容出错**（落盘后、提交校验前把 `a.txt` 内容改坏）：
+  `ApplyError: 校验失败：文件大小不一致 a.txt：落盘 8 / 归档 100`，回滚后
+  目标盘残留 `[]`、临时文件 `[]`、暂存 `[]`。
+- 预置的历史 `.restore-tmp-*` 文件在失败路径与下一次成功提交时被清扫，
+  不带该前缀的用户旧文件（`keep-me.txt` 等）原样保留。
+
+### 6. 大小写保留与重复成员（语义复核）
+
+- 干净目标上还原含 `Data.txt` / `data.txt` / `DATA.TXT` 的包：三个文件全部
+  保留为 `DATA.TXT`、`Data.restored-1.txt`、`data.restored-2.txt`，内容各自
+  正确、物理互不覆盖。
+- 同一规范化路径 `x/y.txt` 出现两次：落盘内容为最后一条（`LAST\n`），报告
+  仅 1 条，被覆盖成员的暂存字节已回收（`total_bytes` 按最后一条计）。
+
+### 7. 部署侧静态校验
+
+- `docker-compose.yml` 经 PyYAML 解析：服务 `web`（端口 `8000:8000`）、
+  `selftest`（profiles `['test']`）、healthcheck 结构正确；
+- `docker-entrypoint.sh` 通过 `bash -n`；全部 Python 模块 `compileall` 通过、
   `import app.web/app.cli/app.engine/app.seed/app.tararchive/app.wsgi` 成功。
-- 样包由 `samples/make_samples.py` 重新生成成功（三个 tar，大小
-  20480/10240/10240 字节），`tar -tvf` 核对成员类型与链接串无误。
+- 实测结束后已停止 gunicorn，宿主机 `data/` 仅保留 `demo_target/.gitkeep`、
+  `spool/.gitkeep` 与根 `.gitkeep`，运行期产物清理干净。
 
-## 三、复现方式
+## 四、复现方式
 
 ```bash
-# 方式 A：Docker Compose（在有 Docker 的环境）
-docker compose up --build          # 打开 http://localhost:8000
-# 页面上先点“写入演示旧文件”（容器入口已自动执行），再上传
-# samples/packages/case-collision.tar；再上传 bad-link.tar 看失败页
-docker compose run --rm selftest   # 容器内跑 116 项自测
+# Docker Compose（有 Docker 的环境；配置无需改动，SPOOL_DIR 默认在 ./data/spool）
+docker compose up --build            # http://localhost:8000 上传样包
+docker compose run --rm selftest     # 容器内跑 153 项自测
 
-# 方式 B：本地 venv
-python3 -m venv .venv && . .venv/bin/activate
-pip install -r requirements.txt
+# 本地（本环境实测方式）
+python3 -m pip install -r requirements.txt
 python samples/make_samples.py
 python -m app.cli seed --target data/demo_target
-python -m app.wsgi                  # http://127.0.0.1:8000
-python scripts/selftest.py          # 116 项断言
+python -m gunicorn -w 2 -b 127.0.0.1:8000 app.wsgi:application
+PYTHONPATH=<依赖目录> python3 scripts/selftest.py      # 153 项
+PYTHONPATH=<依赖目录> python3 scripts/memory_bench.py  # 内存基准
 ```
 
-## 四、未完成项 / 已知局限（如实说明）
+## 五、未完成项 / 已知局限（如实说明）
 
-1. **Docker Compose 未在本沙箱实跑**：环境无 docker 客户端/守护进程且无
-   容器能力（`CapEff=0`、无 socket），无法执行 `docker compose build/up`。
-   已用与 Dockerfile 完全相同的依赖版本和同款 gunicorn 命令在本机完成
-   HTTP 实测，并校验了 compose YAML、Dockerfile 指令与入口脚本逻辑；
-   在具备 Docker 的环境中首次构建会从 Docker Hub 拉 `python:3.11-slim`
-   并安装固定版本依赖（本环境已验证这些包可从 PyPI 安装）。
-2. **未做真实浏览器视觉回归 / 截图**：页面通过 Flask test-client、真实
-   gunicorn + curl 验证状态码与全部关键文案/数据，CSS 可正常加载；
-   没有无头浏览器做像素级检查。
-3. **CI 语义是应用层 `casefold()`**：未模拟 Windows/macOS 共享盘的 Unicode
-   NFC/NFD 规范化、保留设备名（`CON`、`NUL`）、尾部点/空格裁剪等规则；
-   替代命名统一用 `.restored-<n>` 后缀（而非 `(1)` 风格），保证唯一与可追溯。
-4. **归档类型范围按需求收敛**：只支持目录、普通文件、相对符号链接（且链接
-   目标必须是归档内普通文件）；硬链接、设备、FIFO、绝对/逃逸链接会令整批
-   失败（这是刻意的安全/语义约束，`bad-link.tar` 即演示此路径）。
-5. **无认证与 CSRF 防护**：定位为本地/可信网络演示工具；compose 默认把
-   8000 端口发布到宿主机所有接口，公网环境使用前应加反向代理与鉴权、
-   覆盖 `SECRET_KEY`。
-6. **大归档为内存读取**：设了 128 MiB 总量上限以适配演示；超大备份应改为
-   流式暂存 + 流式规划，当前未实现。
-7. 工作区改动按要求**未提交 git**（遵循“仅在用户要求时提交”）；所有新增
-   文件均在 `/workspace` 工作树中，运行期数据已清理。
+1. **Docker Compose 未在本沙箱实跑**：环境无 docker 客户端/守护进程与容器
+   能力，已用同版本依赖 + 同款 gunicorn 命令完成真实 HTTP/并发/内存实测，
+   并校验 compose YAML、Dockerfile、入口脚本；有 Docker 的环境可直接
+   `docker compose up --build`（首次会从 Docker Hub 拉 `python:3.11-slim`）。
+2. **未做无头浏览器视觉回归**：页面以 Flask test-client、真实 gunicorn +
+   curl 验证状态码与全部关键文案/落点数据，CSS 可正常加载，无像素级截图。
+3. **内存换磁盘**：正文峰值内存与体积无关，但归档会在 `SPOOL_DIR` 暂存一份
+   与解压总量等大的临时文件（受 128 MiB 总量上限约束），任务结束自动释放；
+   磁盘写满会在写盘阶段报错并整批回滚。暂存根可经 `SPOOL_DIR` 指到独立卷。
+4. **CI 语义仍是应用层 `casefold()`**：未模拟 Windows/macOS 的 NFC/NFD、
+   保留设备名、尾部点/空格裁剪；替代命名统一 `.restored-<n>`。
+5. **归档类型范围不变**：仅目录 / 普通文件 / 指向归档内普通文件的相对符号
+   链接；硬链接、设备、FIFO、绝对/逃逸链接仍令整批失败。
+6. **无认证与 CSRF**：本地/可信网络演示定位，compose 默认发布到宿主机所有
+   接口，公网部署前需加反向代理、鉴权并覆盖 `SECRET_KEY`。
+7. 工作区改动按要求**未提交 git**（遵循“仅在用户要求时提交”）；所有改动在
+   `/workspace` 工作树，运行期数据已清理。

@@ -17,9 +17,11 @@
 
 ```
 app/
-  config.py       环境变量配置（DATA_DIR / RESTORE_ROOT / 上传上限等）
-  tararchive.py   安全读取 TAR：路径规范化、防逃逸、大小/数量上限、类型白名单
-  engine.py       CI 判重索引、撞名让位、目录合用、链接重写、事务应用+回滚、跨进程锁
+  config.py       环境变量配置（DATA_DIR / RESTORE_ROOT / SPOOL_DIR / 上传上限等）
+  tararchive.py   流式安全读取 TAR：路径规范化、防逃逸、大小/数量上限、类型白名单；
+                  正文分块落到私有暂存目录，绝不整体进内存
+  engine.py       CI 判重索引、撞名让位、目录合用、链接重写、流式写盘+哈希校验、
+                  事务回滚、临时文件清扫、提交阶段跨进程锁（读档在锁外并行）
   seed.py         演示旧文件种子 / 目录树浏览 / 重置
   web.py          Flask 路由（上传、结果页、报告回看、种子、重置、健康检查）
   cli.py          命令行 seed / reset / restore（--json）
@@ -31,8 +33,9 @@ samples/
   packages/case-collision.tar   主样包：撞名 + 目录合用 + 跨目录链接
   packages/crossdir-links.tar   纯跨目录/深层相对链接
   packages/bad-link.tar         坏链接（目标缺失/绝对/逃逸），用于失败演示
-scripts/selftest.py          116 项断言的端到端自测（引擎 + HTTP + CLI）
-data/                         运行期数据（demo_target 演示盘、uploads、reports）
+scripts/selftest.py          153 项断言的端到端自测（引擎 + 并发 + HTTP + CLI）
+scripts/memory_bench.py      不同解压体积下的正文峰值内存基准
+data/                         运行期数据（demo_target 演示盘、uploads、spool、reports）
 Dockerfile / docker-compose.yml / docker-entrypoint.sh
 ```
 
@@ -130,12 +133,20 @@ python -m app.cli restore --tar samples/packages/bad-link.tar \
   拒绝绝对路径、盘符与 `..` 逃逸；解析目标必须是归档内 `kind=file` 的条目；
   新链接串为 `os.path.relpath(目标实际路径, 链接实际所在目录)`。
 - **事务**：应用阶段按规划顺序创建目录 / 临时文件 `fsync` + 同盘 `rename` 落盘 /
-  `os.symlink`，每步记入日志；成功后逐文件比对字节、逐链接比对 `readlink`。
-  任何失败执行逆序回滚（删链接/文件、空目录 `rmdir`），回滚错误会升级为
-  `RollbackError`。同一目标目录用 `fcntl.flock` 跨进程串行化（gunicorn 多 worker
-  或重复请求也不会交错）。
+  `os.symlink`，每步记入日志；成功后逐文件做**流式 sha256 校验**（与暂存原文
+  哈希比对，不把文件读进内存）、逐链接比对 `readlink`。任何失败执行逆序回滚
+  （删链接/文件、空目录 `rmdir`），并清扫本应用前缀的全部临时文件，回滚错误会
+  升级为 `RollbackError`。**同一目标目录的提交阶段**用 `fcntl.flock` 跨进程
+  串行化；读归档/流式暂存发生在锁外，因此一个大包还在校验归档时，另一页上传的
+  小包无需等待、可以先恢复完。
+- **流式内存模型**：归档正文从不整体进内存。读取时按 64 KiB 分块从 tar 流写入
+  每个任务私有的暂存目录（`SPOOL_DIR`，默认 `data/spool`），写盘时再分块拷贝
+  到目标盘临时文件并原子改名；单次恢复处理正文的峰值内存只与分块大小有关，与
+  单个文件大小、整包解压总量都无关。任务结束（含失败）暂存目录整体删除。
 - **TAR 安全**：拒绝绝对路径、`..` 逃逸、NUL、盘符、硬链接、设备/FIFO；
-  单文件 32 MiB、总量 128 MiB、成员 10000 上限；全程不使用 `extractall`。
+  单文件 32 MiB、总量 128 MiB、成员 10000 上限（限额保持不变，流式累计校验）；
+  全程不使用 `extractall`；规范化后相同的归档路径取最后一条（前一条暂存正文
+  立即回收）。
 
 ## 自测
 
@@ -149,18 +160,22 @@ python scripts/selftest.py
 docker compose run --rm selftest
 ```
 
-当前版本：**116 项断言全部通过**，覆盖撞名恢复（含三方大小写同名、重复还原）、
+当前版本：**153 项断言全部通过**，覆盖撞名恢复（含三方大小写同名、重复还原）、
 目录合用、跨目录链接重写与跟随、坏链接规划失败原子性、注入写入失败回滚、
-只读目录真实权限失败、路径安全单元、Flask test-client 全路由、CLI。
-实测记录与未完成项见 [`REPORT.md`](./REPORT.md)。
+只读目录真实权限失败、**流式读取内存与暂存清理、跨进程并发交错（小包不被
+大包阻塞）、失败后临时文件/暂存清扫、重复成员取最后一条与流式限额**、
+Flask test-client 全路由、CLI。另可用 `scripts/memory_bench.py` 复现不同
+解压体积（1 MiB ~ 120 MiB）下正文峰值内存持平。实测记录与未完成项见
+[`REPORT.md`](./REPORT.md)。
 
 ## 配置（环境变量）
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
-| `DATA_DIR` | `<仓库>/data` | 数据根（报告/上传/演示盘的父目录） |
+| `DATA_DIR` | `<仓库>/data` | 数据根（报告/上传/暂存/演示盘的父目录） |
 | `RESTORE_ROOT` | `$DATA_DIR/demo_target` | 本地演示还原目录（模拟共享盘） |
 | `UPLOAD_DIR` | `$DATA_DIR/uploads` | 上传暂存（处理后即删） |
+| `SPOOL_DIR` | `$DATA_DIR/spool` | 归档正文流式暂存根（每任务一个私有子目录，用后即删） |
 | `REPORT_DIR` | `$DATA_DIR/reports` | JSON 报告 |
 | `MAX_UPLOAD_BYTES` | `268435456` (256 MiB) | Flask 上传上限 |
 | `SECRET_KEY` | 内置开发值 | Flask flash/session 密钥，部署请覆盖 |
@@ -175,3 +190,6 @@ docker compose run --rm selftest
   保留字符/保留名）；判重键为 `casefold()`。
 - 仅支持普通文件、目录、相对符号链接三类归档成员；硬链接、设备、FIFO 等会令整批失败。
 - 页面无登录认证 / CSRF 防护，仅供本地或可信网络演示；不要直接暴露公网。
+- 正文已改为流式暂存，峰值内存与单文件/整包解压大小无关；但归档会在
+  `SPOOL_DIR` 占用一份与解压总量等大的临时磁盘空间（受 128 MiB 总量上限
+  约束），任务结束（含失败）自动释放；磁盘写满会在写盘阶段报错并整批回滚。

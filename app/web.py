@@ -170,7 +170,12 @@ def create_app(config_overrides: dict | None = None) -> Flask:
         upload.save(spool_path)
 
         try:
-            report = restore_tar(spool_path, settings.restore_root, tar_name=original_name)
+            report = restore_tar(
+                spool_path,
+                settings.restore_root,
+                tar_name=original_name,
+                spool_dir=settings.spool_dir,
+            )
         except RestoreError as exc:
             report = failure_report(original_name, settings.restore_root, exc)
             with contextlib.suppress(OSError):

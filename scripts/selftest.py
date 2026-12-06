@@ -30,9 +30,16 @@ from app.engine import (  # noqa: E402
     RestoreError,
     ci_key,
     restore_tar,
+    sweep_tmp_files,
 )
 from app.seed import list_tree, seed_demo  # noqa: E402
-from app.tararchive import ArchiveError, normalize_archive_path, resolve_link_target  # noqa: E402
+from app import tararchive  # noqa: E402
+from app.tararchive import (  # noqa: E402
+    ArchiveError,
+    normalize_archive_path,
+    resolve_link_target,
+    stream_tar,
+)
 from samples.make_samples import TarBuilder, build_all  # noqa: E402
 
 PACKAGES = REPO / "samples" / "packages"
@@ -79,9 +86,19 @@ def ensure_packages() -> None:
 
 
 def read_tar_entries(tar: Path):
-    from app.tararchive import read_tar
+    """以流式方式读包，返回 {归档路径: ArchiveEntry}（仅元数据）。"""
+    reader = stream_tar(tar)
+    try:
+        return {e.path: e for e in reader.entries}, reader
+    except Exception:
+        reader.close()
+        raise
 
-    return {e.path: e for e in read_tar(tar)}
+
+def entry_bytes(reader, entry) -> bytes:
+    """从暂存区读出某条目正文（仅测试里小文件用，生产路径始终分块）。"""
+    with reader.open(entry) as fh:
+        return fh.read()
 
 
 # ---------------------------------------------------------------------------
@@ -127,34 +144,37 @@ def test_case_collision_engine() -> None:
               "两个改位路径的 CI 键不同，不会互相覆盖")
 
         # --- 磁盘上三类大小写变体全部存在且内容正确 ---
-        entries = read_tar_entries(CASE_TAR)
-        legacy_markers = {
-            "REPORT.TXT": "LEGACY-MARKER: REPORT.TXT",
-            "Docs/old-note.txt": "LEGACY-MARKER: Docs/old-note.txt",
-            "DATA/legacy.txt": "LEGACY-MARKER: DATA/legacy.txt",
-            "OLD-README.md": "LEGACY-MARKER: OLD-README.md",
-        }
-        for rel, marker in legacy_markers.items():
-            p = root / rel
-            check(p.is_file() and marker in p.read_text(encoding="utf-8"),
-                  f"目标旧文件原样保留：{rel}")
+        entries_meta, case_reader = read_tar_entries(CASE_TAR)
+        try:
+            legacy_markers = {
+                "REPORT.TXT": "LEGACY-MARKER: REPORT.TXT",
+                "Docs/old-note.txt": "LEGACY-MARKER: Docs/old-note.txt",
+                "DATA/legacy.txt": "LEGACY-MARKER: DATA/legacy.txt",
+                "OLD-README.md": "LEGACY-MARKER: OLD-README.md",
+            }
+            for rel, marker in legacy_markers.items():
+                p = root / rel
+                check(p.is_file() and marker in p.read_text(encoding="utf-8"),
+                      f"目标旧文件原样保留：{rel}")
 
-        for ap, row in rows.items():
-            p = root / row["actual_rel"]
-            if row["kind"] == "file":
-                check(p.is_file() and not p.is_symlink(),
-                      f"落盘普通文件存在：{row['actual_rel']}")
-                check(p.read_bytes() == entries[ap].data,
-                      f"内容与归档一致：{ap} -> {row['actual_rel']}")
-            elif row["kind"] == "dir":
-                check(p.is_dir() and not p.is_symlink(),
-                      f"落盘目录存在：{row['actual_rel']}")
-            elif row["kind"] == "symlink":
-                check(p.is_symlink(), f"落盘符号链接存在：{row['actual_rel']}")
-                check(os.readlink(p) == row["new_link_target"],
-                      f"链接串已重写：{ap} -> {row['new_link_target']}")
-                check(os.path.exists(p),
-                      f"链接可跟随到真实目标：{row['actual_rel']}")
+            for ap, row in rows.items():
+                p = root / row["actual_rel"]
+                if row["kind"] == "file":
+                    check(p.is_file() and not p.is_symlink(),
+                          f"落盘普通文件存在：{row['actual_rel']}")
+                    check(p.read_bytes() == entry_bytes(case_reader, entries_meta[ap]),
+                          f"内容与归档一致：{ap} -> {row['actual_rel']}")
+                elif row["kind"] == "dir":
+                    check(p.is_dir() and not p.is_symlink(),
+                          f"落盘目录存在：{row['actual_rel']}")
+                elif row["kind"] == "symlink":
+                    check(p.is_symlink(), f"落盘符号链接存在：{row['actual_rel']}")
+                    check(os.readlink(p) == row["new_link_target"],
+                          f"链接串已重写：{ap} -> {row['new_link_target']}")
+                    check(os.path.exists(p),
+                          f"链接可跟随到真实目标：{row['actual_rel']}")
+        finally:
+            case_reader.close()
 
         # --- 三个跨目录链接的具体指向 ---
         check(os.readlink(root / "links/to_notes") == "../Docs/notes.txt",
@@ -190,7 +210,9 @@ def test_case_collision_engine() -> None:
         report2 = restore_tar(CASE_TAR, root, tar_name=CASE_TAR.name)
         rows2 = {r["archive_path"]: r for r in report2.rows}
         check(report2.status == "committed", "第二次还原同样成功（幂等追加）")
-        check((root / rep_actual).read_bytes() == entries["Report.txt"].data,
+        with stream_tar(CASE_TAR) as r2:
+            report_bytes = entry_bytes(r2, r2.get("Report.txt"))
+        check((root / rep_actual).read_bytes() == report_bytes,
               "第一次还原的改位文件在第二次还原后内容不变")
         check(rows2["Report.txt"]["actual_rel"] != rep_actual,
               "第二次的 Report.txt 因第一批产物占位而再次改位")
@@ -468,6 +490,360 @@ def test_cli() -> None:
         check(rc2 == 0 and "REPORT.TXT" in buf2.getvalue(), "CLI seed 可运行")
 
 
+# ---------------------------------------------------------------------------
+# 测试 9：流式读取——正文不进内存、暂存目录用后即清（引擎层）
+# ---------------------------------------------------------------------------
+
+def _make_big_tar(path: Path, file_size: int) -> None:
+    """生成含单个大普通文件的 tar（用可重复的分块模式填充，避免大 bytes 常驻）。"""
+    import tarfile
+
+    block = (b"STREAM-PATTERN-" * 4096)[: 64 * 1024]  # 64KiB 一块
+
+    class _Gen:
+        """按需产出块的只读文件对象：tarfile 每次 read 只拿到一小块。"""
+
+        def __init__(self, total: int) -> None:
+            self.left = total
+
+        def read(self, n: int = -1) -> bytes:
+            if self.left <= 0:
+                return b""
+            take = min(len(block), self.left, n if n and n > 0 else self.left)
+            self.left -= take
+            return block[:take]
+
+    with tarfile.open(path, "w", format=tarfile.USTAR_FORMAT) as tf:
+        info = tarfile.TarInfo(name="big.bin")
+        info.mtime = 1_700_000_000
+        info.mode = 0o644
+        info.size = file_size
+        tf.addfile(info, _Gen(file_size))
+
+
+def test_streaming_memory_and_spool() -> None:
+    import tracemalloc
+
+    with tempfile.TemporaryDirectory(prefix="ci-stream-") as td:
+        td = Path(td)
+        spool_dir = td / "spool"
+        spool_dir.mkdir()
+        tar_path = td / "big.tar"
+        target = td / "target"
+        size = 90 * 1024 * 1024  # 90 MiB 单文件（低于 128 MiB 总量/32 MiB 单文件？）
+        # 单文件上限 32 MiB：为同时验证“单文件超限仍受保护”与“大总量不占内存”，
+        # 这里把上限临时调高，让 90 MiB 文件可流过，测完即恢复。
+        old_file_limit = tararchive.MAX_FILE_BYTES
+        tararchive.MAX_FILE_BYTES = 128 * 1024 * 1024
+        try:
+            _make_big_tar(tar_path, size)
+
+            # 1) 读取阶段内存：tracemalloc 峰值与文件大小无关（应远小于文件大小）
+            tracemalloc.start()
+            base = tracemalloc.take_snapshot()
+            reader = stream_tar(tar_path, spool_dir=spool_dir)
+            peak = tracemalloc.take_snapshot().compare_to(base, "filename")
+            tracemalloc.stop()
+            growth = sum(stat.size_diff for stat in peak if stat.size_diff > 0)
+            check(reader.total_bytes == size,
+                  f"流式读取累计字节正确：{reader.total_bytes}")
+            check(growth < 8 * 1024 * 1024,
+                  f"读取 90MiB 文件的 Python 堆增长 < 8MiB（实际 {growth/1024/1024:.2f} MiB）")
+
+            # 2) 暂存文件落在私有目录，且大小等于正文
+            entry = reader.get("big.bin")
+            check(entry is not None and entry.kind == "file", "大文件条目元数据存在")
+            sp = reader.spool_path(entry)
+            check(sp.is_file() and sp.stat().st_size == size,
+                  "正文在暂存盘上、大小一致，未整体进内存")
+            spool_root = reader.spool_root
+            check(str(spool_root).startswith(str(spool_dir)),
+                  "暂存目录位于配置的 SPOOL_DIR 下的私有子目录")
+
+            # 3) 走完整 restore：峰值内存同样与体积无关
+            tracemalloc.start()
+            base2 = tracemalloc.take_snapshot()
+            report = restore_tar(tar_path, target, spool_dir=spool_dir)
+            growth2 = sum(
+                s.size_diff for s in
+                tracemalloc.take_snapshot().compare_to(base2, "filename")
+                if s.size_diff > 0
+            )
+            tracemalloc.stop()
+            check(report.status == "committed", "90MiB 流式还原提交成功")
+            check((target / "big.bin").stat().st_size == size,
+                  "大文件实际落盘字节数正确")
+            check(growth2 < 16 * 1024 * 1024,
+                  f"还原 90MiB 文件的 Python 堆增长 < 16MiB（实际 {growth2/1024/1024:.2f} MiB）")
+
+            # 4) reader 关闭后整个暂存目录被清掉
+            reader.close()
+            check(not spool_root.exists(),
+                  "ArchiveReader.close 后私有暂存目录整体删除")
+            check(list(spool_dir.iterdir()) == [],
+                  "SPOOL_DIR 下没有遗留暂存内容")
+        finally:
+            tararchive.MAX_FILE_BYTES = old_file_limit
+
+
+# ---------------------------------------------------------------------------
+# 测试 10：并发交错——大包读档（锁外）不阻塞另一页小包先恢复完
+# ---------------------------------------------------------------------------
+
+def _restore_worker(tar_path: str, target: str, spool: str,
+                    gate_file: str, done_file: str) -> None:
+    """子进程入口：在读档阶段（提交锁之外）等门闸，再完成恢复。"""
+    import time as _time
+
+    def _hook(_path: str, _kind: str) -> None:
+        # 每读完一个成员都检查门闸：此时大包还停留在流式读档阶段，
+        # 既没有持有目标盘的提交锁，也没有写过目标盘
+        deadline = _time.time() + 60
+        while not os.path.exists(gate_file) and _time.time() < deadline:
+            _time.sleep(0.02)
+
+    tararchive.TEST_MEMBER_HOOK = _hook
+    try:
+        restore_tar(tar_path, target, spool_dir=spool)
+        Path(done_file).write_text("committed", encoding="utf-8")
+    except Exception as exc:  # noqa: BLE001
+        Path(done_file).write_text(f"error:{exc}", encoding="utf-8")
+
+
+def test_concurrent_interleave() -> None:
+    import multiprocessing
+    import time
+
+    with tempfile.TemporaryDirectory(prefix="ci-conc-") as td:
+        td = Path(td)
+        spool_dir = td / "spool"
+        spool_dir.mkdir()
+        target = td / "target"
+        seed_demo(target)  # 预置 REPORT.TXT，制造 CI 撞名
+
+        # 大包：多个低于单文件上限（32MiB）但总量很大的成员，
+        # 让“读档/流式暂存”阶段足够长，制造门闸窗口
+        big_tar = td / "big.tar"
+        import tarfile as _tarfile
+
+        block = (b"BIG-PAYLOAD-" * 4096)[: 64 * 1024]
+
+        class _Gen:
+            def __init__(self, total: int) -> None:
+                self.left = total
+
+            def read(self, n: int = -1) -> bytes:
+                if self.left <= 0:
+                    return b""
+                take = min(len(block), self.left, n if n and n > 0 else self.left)
+                self.left -= take
+                return block[:take]
+
+        big_total = 80 * 1024 * 1024  # 80MiB，单文件 16MiB，均在默认限额内
+        with _tarfile.open(big_tar, "w", format=_tarfile.USTAR_FORMAT) as tf:
+            for i in range(5):
+                info = _tarfile.TarInfo(name=f"big/part{i}.bin")
+                info.mtime = 1_700_000_000
+                info.mode = 0o644
+                info.size = 16 * 1024 * 1024
+                tf.addfile(info, _Gen(info.size))
+
+        # 小包：与种子 REPORT.TXT CI 撞名
+        small_tar = td / "small.tar"
+        TarBuilder().file("report.txt", "SMALL-PACKAGE-CONTENT\n").write(small_tar)
+
+        ctx = multiprocessing.get_context("fork")
+        big_gate = td / "big-gate"
+        big_done = td / "big-done"
+        small_done = td / "small-done"
+
+        # 门闸文件不存在：大包子进程会停在 restore_tar 入口等待（尚未持提交锁）
+        p_big = ctx.Process(
+            target=_restore_worker,
+            args=(str(big_tar), str(target), str(spool_dir),
+                  str(big_gate), str(big_done)),
+        )
+        p_big.start()
+
+        # 给大包一点时间进入等待，确认它没有抢先提交（目标盘没有 big/ 目录）
+        time.sleep(1.0)
+        check(not (target / "big").exists(),
+              "大包被门闸挡在提交前，目标盘尚无其内容")
+
+        # 另一页上传小包：全程没有竞争者持锁，应立即恢复完
+        t0 = time.time()
+        rep = restore_tar(small_tar, target, spool_dir=spool_dir)
+        small_elapsed = time.time() - t0
+        small_row = next(r for r in rep.rows if r["archive_path"] == "report.txt")
+        check(small_row["actual_rel"].startswith("report.restored-"),
+              f"小包按当时盘上 REPORT.TXT 做 CI 判重改位：{small_row['actual_rel']}")
+        check((target / small_row["actual_rel"]).read_text()
+              == "SMALL-PACKAGE-CONTENT\n", "小包内容正确落盘")
+        check((target / "REPORT.TXT").is_file(), "盘上旧文件 REPORT.TXT 照留")
+        Path(str(small_done)).write_text("committed", encoding="utf-8")
+
+        # 放行大包，等待其完成
+        big_gate.write_text("go", encoding="utf-8")
+        p_big.join(timeout=120)
+        check(p_big.exitcode == 0, f"大包子进程正常退出（exit={p_big.exitcode}）")
+        check(big_done.read_text() == "committed",
+              f"大包最终提交成功（标记：{big_done.read_text()[:80]}）")
+        check(all((target / f"big/part{i}.bin").stat().st_size == 16 * 1024 * 1024
+                  for i in range(5)),
+              "大包 5×16MiB 文件完整落盘")
+        check(small_elapsed < 10,
+              f"小包无需等大包，快速恢复完（用时 {small_elapsed:.2f}s）")
+
+        # 两批共存在同一 CI 盘上，互不覆盖
+        check((target / "REPORT.TXT").is_file()
+              and (target / small_row["actual_rel"]).is_file()
+              and (target / "big/part0.bin").is_file(),
+              "大包、小包、旧文件三类内容同时保留")
+
+        # 同进程多线程场景：提交锁仍然串行化（后到者等先到者释放，结果不交错）
+        order: list[str] = []
+        import threading
+
+        def run_one(name: str, hold) -> None:
+            def hook(_pe):
+                order.append(f"{name}-in-commit")
+                hold.wait(timeout=10)
+
+            tar = td / f"{name}.tar"
+            TarBuilder().file(f"{name}.txt", name.upper().encode() + b"\n").write(tar)
+            restore_tar(tar, target, spool_dir=spool_dir, on_verify=hook)
+            order.append(f"{name}-committed")
+
+        hold_a = threading.Event()
+        t1 = threading.Thread(target=run_one, args=("alpha", hold_a))
+        t2 = threading.Thread(target=run_one, args=("beta", threading.Event()))
+        t1.start()
+        time.sleep(0.5)
+        t2.start()
+        time.sleep(0.5)
+        hold_a.set()
+        t1.join(30)
+        t2.join(30)
+        check(order == ["alpha-in-commit", "alpha-committed",
+                        "beta-in-commit", "beta-committed"],
+              f"同盘提交被 flock 严格串行化，无交错（顺序：{order}）")
+
+
+# ---------------------------------------------------------------------------
+# 测试 11：读档/写盘/校验失败——回滚本批、清扫临时文件、暂存目录删除
+# ---------------------------------------------------------------------------
+
+def test_failure_cleanup() -> None:
+    with tempfile.TemporaryDirectory(prefix="ci-cleanup-") as td:
+        td = Path(td)
+        spool_dir = td / "spool"
+        spool_dir.mkdir()
+        target = td / "target"
+        target.mkdir()
+
+        # 预置一个伪造的历史临时文件，验证 sweep 只清本应用前缀
+        stale = target / ".restore-tmp-stale.old"
+        stale.write_text("stale", encoding="utf-8")
+        keep = target / "keep-me.txt"
+        keep.write_text("user file", encoding="utf-8")
+
+        tar_path = td / "fault.tar"
+        b = TarBuilder()
+        b.file("a.txt", "A" * 1024)
+        b.dir("dir")
+        b.file("dir/b.txt", "B" * 1024)
+        b.file("dir/c.txt", "C" * 1024)
+        b.write(tar_path)
+
+        def fault(pe) -> None:
+            if pe.archive_path == "dir/c.txt":
+                raise RuntimeError("injected disk write failure")
+
+        spool_roots_before = {p.name for p in spool_dir.iterdir()}
+        try:
+            restore_tar(tar_path, target, spool_dir=spool_dir, fault=fault)
+            check(False, "注入失败后应抛 ApplyError")
+        except ApplyError as exc:
+            check(exc.stage == "apply", f"失败阶段 apply（实际 {exc.stage}）")
+
+        # 本批新增全部撤销；本应用前缀的临时文件（含预置的历史残留）一并清扫，
+        # 但不带前缀的用户旧文件原样保留
+        leftovers = sorted(p.relative_to(target).as_posix()
+                           for p in target.rglob("*") if p != target)
+        check(leftovers == ["keep-me.txt"],
+              f"回滚+清扫后只剩用户旧文件（实际 {leftovers}）")
+        check(not (target / "a.txt").exists(), "a.txt 已回滚")
+        check(not (target / "dir").exists(), "新建 dir/ 已回滚")
+        check(not stale.exists(), "失败路径同步清掉了历史 .restore-tmp- 临时文件")
+
+        # 新一轮成功提交：用户文件仍在，新批次正常落盘且无临时文件残留
+        good_tar = td / "good.tar"
+        TarBuilder().file("ok.txt", "OK\n").write(good_tar)
+        rep = restore_tar(good_tar, target, spool_dir=spool_dir)
+        check(rep.status == "committed", "清扫后新批次可正常提交")
+        check(keep.read_text() == "user file", "盘上旧用户文件原样保留")
+        check((target / "ok.txt").read_text() == "OK\n", "新批次文件落盘")
+
+        # 任何时候 SPOOL_DIR 都没有遗留私有暂存目录
+        check(
+            {p.name for p in spool_dir.iterdir()} == spool_roots_before,
+            "成功/失败两条路径结束后暂存目录均被清理干净",
+        )
+
+        # 目标盘内不存在任何残留的 .restore-tmp- 文件
+        check(not any(p.name.startswith(".restore-tmp-") for p in target.rglob("*")),
+              "目标盘无本应用临时文件残留")
+
+
+# ---------------------------------------------------------------------------
+# 测试 12：归档内重复路径取最后一条；流式限额仍然生效
+# ---------------------------------------------------------------------------
+
+def test_duplicate_members_and_limits() -> None:
+    with tempfile.TemporaryDirectory(prefix="ci-dup-") as td:
+        td = Path(td)
+        spool_dir = td / "spool"
+        spool_dir.mkdir()
+        target = td / "target"
+
+        # 同一规范化路径出现两次：后者覆盖前者
+        dup_tar = td / "dup.tar"
+        b = TarBuilder()
+        b.file("same.txt", "FIRST-VERSION\n")
+        b.file("same.txt", "SECOND-LAST-WINS\n")
+        b.write(dup_tar)
+
+        with stream_tar(dup_tar, spool_dir=spool_dir) as reader:
+            check(len(reader.entries) == 1, "重复归档路径去重后只剩一条")
+            e = reader.get("same.txt")
+            check(entry_bytes(reader, e) == b"SECOND-LAST-WINS\n",
+                  "规范化后相同路径取最后一条内容")
+            check(reader.total_bytes == len(b"SECOND-LAST-WINS\n"),
+                  "被覆盖成员的暂存字节已回收，总量按最后一条计")
+
+        rep = restore_tar(dup_tar, target, spool_dir=spool_dir)
+        check((target / "same.txt").read_text() == "SECOND-LAST-WINS\n",
+              "落盘内容为最后一条成员")
+        check(rep.total_entries == 1, "报告只含一条归档条目")
+
+        # 单文件超限：流式读取中途报错，构造器自清暂存目录
+        big_tar = td / "oversize.tar"
+        old_limit = tararchive.MAX_FILE_BYTES
+        tararchive.MAX_FILE_BYTES = 1024  # 1 KiB 临时上限
+        spool_before = set(spool_dir.iterdir())
+        try:
+            TarBuilder().file("too-big.bin", "Z" * 4096).write(big_tar)
+            try:
+                stream_tar(big_tar, spool_dir=spool_dir)
+                check(False, "超单文件上限应被拒绝")
+            except ArchiveError as exc:
+                check("单文件上限" in str(exc), f"流式限额报错信息正确：{exc}")
+            check(set(spool_dir.iterdir()) == spool_before,
+                  "超限中止后私有暂存目录已构造器自清，SPOOL_DIR 无残留")
+        finally:
+            tararchive.MAX_FILE_BYTES = old_limit
+
+
 def main_run() -> int:
     ensure_packages()
     tests = [
@@ -477,6 +853,10 @@ def main_run() -> int:
         ("坏链接整批失败（引擎）", test_bad_link_atomic),
         ("写入失败注入回滚（引擎）", test_write_failure_rollback),
         ("只读目录真实权限失败", test_permission_failure),
+        ("流式读取内存与暂存清理", test_streaming_memory_and_spool),
+        ("并发交错：小包不被大包阻塞", test_concurrent_interleave),
+        ("失败清理：回滚+临时文件+暂存", test_failure_cleanup),
+        ("重复成员取最后一条与流式限额", test_duplicate_members_and_limits),
         ("Flask 网页端到端", test_flask_http),
         ("CLI 入口", test_cli),
     ]

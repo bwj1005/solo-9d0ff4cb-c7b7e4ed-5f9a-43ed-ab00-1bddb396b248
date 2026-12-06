@@ -22,6 +22,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import fcntl
+import hashlib
 import os
 import sys
 import time
@@ -30,7 +31,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 
-from .tararchive import ArchiveEntry, ArchiveError, read_tar, resolve_link_target
+from .tararchive import (
+    ArchiveEntry,
+    ArchiveError,
+    ArchiveReader,
+    resolve_link_target,
+    stream_tar,
+)
 
 # 处置方式常量
 DISP_CREATE = "create"            # 新落地
@@ -320,9 +327,34 @@ def build_plan(target_root: Path, entries: list[ArchiveEntry]) -> list[PlannedEn
 
 JournalItem = tuple[str, str]  # (kind: dir|file|symlink, actual_rel)
 
+# 与 tararchive.STREAM_CHUNK 保持同一量级：正文任一刻只驻留一个分块
+COPY_CHUNK = 64 * 1024
+# 本应用写入临时文件的固定前缀，失败清扫时只认这个前缀，绝不碰用户文件
+TMP_PREFIX = ".restore-tmp-"
+
 
 def _rel(path: Path, root: Path) -> str:
     return path.relative_to(root).as_posix()
+
+
+def sweep_tmp_files(root: Path) -> list[str]:
+    """清掉本应用历史失败可能遗留在目标盘里的临时文件。
+
+    只删除文件名以 ``TMP_PREFIX`` 开头的普通文件（含损坏的符号链接占位），
+    目录与其他任何文件一律不动；返回被清理的相对路径，供报告/日志使用。
+    """
+    removed: list[str] = []
+    if not root.exists():
+        return removed
+    for p in root.rglob(f"{TMP_PREFIX}*"):
+        try:
+            if p.is_symlink() or p.is_file():
+                p.unlink()
+                removed.append(_rel(p, root))
+        except OSError:
+            # 清扫是尽力而为：残留不影响判重（前缀名不会与规划路径冲突）
+            continue
+    return removed
 
 
 def _ensure_dir(dest: Path, root: Path, journal: list[JournalItem]) -> None:
@@ -339,23 +371,62 @@ def _ensure_dir(dest: Path, root: Path, journal: list[JournalItem]) -> None:
     journal.append(("dir", _rel(dest, root)))
 
 
-def _write_file(dest: Path, data: bytes, root: Path, journal: list[JournalItem]) -> None:
+def _stream_file(
+    src,
+    tmp: Path,
+    expected_size: int,
+    label: str,
+) -> tuple[int, "hashlib._Hash"]:
+    """把一个二进制流分块写入临时文件并累计 sha256，全程不缓存全文。"""
+    digest = hashlib.sha256()
+    written = 0
+    with open(tmp, "wb") as out:
+        while True:
+            chunk = src.read(COPY_CHUNK)
+            if not chunk:
+                break
+            written += len(chunk)
+            if expected_size is not None and written > expected_size:
+                raise ApplyError(f"写入普通文件失败 {label}: 实际字节数超过归档声明大小")
+            digest.update(chunk)
+            out.write(chunk)
+        out.flush()
+        os.fsync(out.fileno())
+    return written, digest
+
+
+def _write_file(
+    dest: Path,
+    reader: ArchiveReader,
+    entry: ArchiveEntry,
+    root: Path,
+    journal: list[JournalItem],
+) -> None:
+    """从暂存正文分块拷贝到目标盘临时文件，再同目录原子改名。
+
+    暂存目录与目标盘可能不在同一文件系统，因此不使用跨设备 rename/link；
+    整个过程内存里只保留一个分块，与文件大小无关。
+    """
     rel = _rel(dest, root)
     if dest.is_symlink() or dest.exists():
         # 规划已保证空闲；这里是最后一道防覆盖闸门
         raise ApplyError(f"目标路径已存在，拒绝覆盖: {rel}")
-    tmp = dest.parent / f".{dest.name}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    tmp = dest.parent / f"{TMP_PREFIX}{dest.name}.{os.getpid()}-{uuid.uuid4().hex[:8]}"
     try:
-        with open(tmp, "wb") as fh:
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
+        with reader.open(entry) as src:
+            written, digest = _stream_file(src, tmp, entry.size, rel)
+        if written != entry.size:
+            raise ApplyError(
+                f"写入普通文件失败 {rel}: 暂存正文 {written} 字节与归档声明 "
+                f"{entry.size} 字节不一致"
+            )
         os.rename(tmp, dest)  # 同文件系统原子改名
     except OSError as exc:
         with contextlib.suppress(OSError):
             tmp.unlink()
         raise ApplyError(f"写入普通文件失败 {rel}: {exc}") from exc
     journal.append(("file", rel))
+    return digest
 
 
 def _make_symlink(dest: Path, target: str, root: Path, journal: list[JournalItem]) -> None:
@@ -398,11 +469,21 @@ FaultHook = Callable[[PlannedEntry], None]
 def apply_plan(
     root: Path,
     planned: list[PlannedEntry],
+    reader: ArchiveReader,
     fault: Optional[FaultHook] = None,
+    on_verify: Optional[FaultHook] = None,
 ) -> list[JournalItem]:
-    """按规划写入目标盘；失败时回滚并抛出 ApplyError。"""
+    """按规划写入目标盘；失败时回滚并抛出 ApplyError。
+
+    正文从归档暂存区流式拷贝，单文件正文不进内存。提交前先清扫本应用
+    遗留临时文件，再逐条做流式哈希校验。
+    """
     journal: list[JournalItem] = []
+    # 落盘内容校验需要暂存原文的哈希，边写边算、随规划条目带过去
+    written_digest: dict[str, "hashlib._Hash"] = {}
     try:
+        # 清掉历史失败残留的本应用临时文件（只认 TMP_PREFIX，不碰其他文件）
+        sweep_tmp_files(root)
         for pe in planned:
             dest = root / pe.actual_rel
             if pe.kind == "dir":
@@ -412,7 +493,8 @@ def apply_plan(
                     fault(pe)
                 # 确保父目录存在（正常情况下祖先节点已处理，这里双保险）
                 _ensure_dir(dest.parent, root, journal)
-                _write_file(dest, pe.source.data, root, journal)
+                digest = _write_file(dest, reader, pe.source, root, journal)
+                written_digest[pe.actual_rel] = digest
             elif pe.kind == "symlink":
                 _ensure_dir(dest.parent, root, journal)
                 assert pe.new_link_target is not None
@@ -420,9 +502,13 @@ def apply_plan(
             else:  # pragma: no cover
                 raise ApplyError(f"不支持的条目类型: {pe.kind}")
 
-        _verify(root, planned)
+        if on_verify is not None:
+            # 并发测试钩子：在“写完但尚未提交校验”的窗口制造交错
+            on_verify(planned[-1])
+        _verify(root, planned, reader, written_digest)
     except ApplyError as exc:
         rb_errors = rollback(root, journal)
+        sweep_tmp_files(root)
         if rb_errors:
             raise RollbackError(
                 str(exc) + "；回滚亦有错误: " + " | ".join(rb_errors)
@@ -430,6 +516,7 @@ def apply_plan(
         raise
     except Exception as exc:  # 防御：任何意外都触发回滚
         rb_errors = rollback(root, journal)
+        sweep_tmp_files(root)
         if rb_errors:
             raise RollbackError(
                 f"写入过程出现意外错误: {exc}；回滚错误: {' | '.join(rb_errors)}"
@@ -438,8 +525,31 @@ def apply_plan(
     return journal
 
 
-def _verify(root: Path, planned: list[PlannedEntry]) -> None:
-    """提交前校验落地结果：类型、内容字节、链接串。"""
+def _stream_digest(path: Path, label: str) -> tuple[int, "hashlib._Hash"]:
+    """对落盘文件做分块 sha256，不把文件读进内存。"""
+    digest = hashlib.sha256()
+    total = 0
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(COPY_CHUNK)
+            if not chunk:
+                break
+            total += len(chunk)
+            digest.update(chunk)
+    return total, digest
+
+
+def _verify(
+    root: Path,
+    planned: list[PlannedEntry],
+    reader: ArchiveReader,
+    written_digest: dict[str, "hashlib._Hash"],
+) -> None:
+    """提交前校验落地结果：类型、大小、流式内容哈希、链接串。
+
+    普通文件的比对方式是“落盘文件分块 sha256 == 写入时对暂存原文算出的
+    sha256”，两侧都不分块之外地占用内存，与文件大小无关。
+    """
     for pe in planned:
         if not pe.in_archive:
             continue
@@ -450,8 +560,37 @@ def _verify(root: Path, planned: list[PlannedEntry]) -> None:
         elif pe.kind == "file":
             if p.is_symlink() or not p.is_file():
                 raise ApplyError(f"校验失败：普通文件未落盘 {pe.actual_rel}")
-            if p.read_bytes() != pe.source.data:
-                raise ApplyError(f"校验失败：文件内容不一致 {pe.actual_rel}")
+            try:
+                actual_size, actual_digest = _stream_digest(p, pe.actual_rel)
+            except OSError as exc:
+                raise ApplyError(
+                    f"校验失败：无法读取落盘文件 {pe.actual_rel}: {exc}"
+                ) from exc
+            if actual_size != pe.source.size:
+                raise ApplyError(
+                    f"校验失败：文件大小不一致 {pe.actual_rel}："
+                    f"落盘 {actual_size} / 归档 {pe.source.size}"
+                )
+            expect_digest = written_digest.get(pe.actual_rel)
+            if expect_digest is None or actual_digest.digest() != expect_digest.digest():
+                raise ApplyError(f"校验失败：文件内容哈希不一致 {pe.actual_rel}")
+            # 再与暂存原文直接比一次哈希，覆盖“写错源/暂存损坏”的情况
+            try:
+                with reader.open(pe.source) as fh:
+                    src_digest = hashlib.sha256()
+                    while True:
+                        chunk = fh.read(COPY_CHUNK)
+                        if not chunk:
+                            break
+                        src_digest.update(chunk)
+            except OSError as exc:
+                raise ApplyError(
+                    f"校验失败：无法读取归档暂存正文 {pe.archive_path}: {exc}"
+                ) from exc
+            if src_digest.digest() != actual_digest.digest():
+                raise ApplyError(
+                    f"校验失败：落盘内容与归档原文不一致 {pe.actual_rel}"
+                )
         elif pe.kind == "symlink":
             if not p.is_symlink():
                 raise ApplyError(f"校验失败：符号链接未落盘 {pe.actual_rel}")
@@ -469,7 +608,12 @@ def _verify(root: Path, planned: list[PlannedEntry]) -> None:
 
 @contextlib.contextmanager
 def restore_lock(target_root: str | os.PathLike[str]) -> Iterator[None]:
-    """对同一演示目录的还原操作加跨进程文件锁，串行化批处理。"""
+    """对同一演示目录的“提交阶段”加跨进程文件锁。
+
+    读归档（解压/校验/暂存）发生在锁外，多个恢复任务可以并行读各自的包；
+    只有真正扫描目标盘、规划与写盘的提交阶段串行化，因此一个大包正在
+    解压校验时，另一个已经准备好的小包可以先拿到锁、先恢复完。
+    """
     root = Path(target_root)
     root.mkdir(parents=True, exist_ok=True)
     lock_path = root.parent / f".{root.name}.restore.lock"
@@ -512,22 +656,49 @@ def restore_tar(
     target_root: str | os.PathLike[str],
     tar_name: Optional[str] = None,
     fault: Optional[FaultHook] = None,
+    on_verify: Optional[FaultHook] = None,
+    spool_dir: str | os.PathLike[str] | None = None,
 ) -> RestoreReport:
     """还原一个 TAR 到目标演示目录，返回可序列化报告。
 
-    任何失败都抛出 RestoreError 子类，且目标目录中不会留下本批内容。
+    阶段划分（决定并发与内存行为）：
+
+    1. **读归档 / 安全校验 / 流式暂存**：在进程私有暂存目录完成，不持有
+       目标盘锁，多个请求可同时进行；正文不落内存，内存占用与单文件大小、
+       整包解压总量无关。
+    2. **提交（持锁）**：``fcntl.flock`` 串行化同一目标盘的扫描 + 规划 +
+       写盘 + 校验，判重索引在这个时刻按盘上现状重新扫描，因此看到的是
+       “当时盘上的路径”。
+    3. 任何阶段失败：本批新增内容按日志逆序回滚、临时文件全部清扫、暂存
+       目录整体删除；目标盘旧文件从不被改动。
     """
     tar_path = Path(tar_path)
     root = Path(target_root)
     started = time.time()
 
-    with restore_lock(root):
-        try:
-            entries = read_tar(tar_path)  # ArchiveError：尚未触碰目标目录
-        except ArchiveError as exc:
-            raise PlanError(f"归档读取/校验失败：{exc}") from exc
-        planned = build_plan(root, entries)  # PlanError：未写入
-        apply_plan(root, planned, fault=fault)  # ApplyError：已回滚
+    # 阶段 1：锁外流式读取。ArchiveError 时尚未触碰目标目录，
+    # reader 退出时自动清掉全部暂存文件。
+    try:
+        reader = stream_tar(tar_path, spool_dir=spool_dir)
+    except ArchiveError as exc:
+        raise PlanError(f"归档读取/校验失败：{exc}") from exc
+
+    try:
+        # 阶段 2：只在提交期间持锁。大包若还停留在阶段 1，不会阻塞小包提交。
+        with restore_lock(root):
+            # 持锁瞬间重新扫描盘上现状再规划，保证按“当时盘上的路径”判重
+            planned = build_plan(root, reader.entries)  # PlanError：未写入
+            apply_plan(  # ApplyError：已回滚并清扫临时文件
+                root, planned, reader, fault=fault, on_verify=on_verify
+            )
+    except RestoreError:
+        # 失败时兜底清扫一次目标盘里的本应用临时文件（正常路径已在 apply 内清扫）
+        with contextlib.suppress(OSError):
+            sweep_tmp_files(root)
+        raise
+    finally:
+        # 无论成功失败，暂存目录与其中正文文件整体删除
+        reader.close()
 
     report = RestoreReport(
         id=uuid.uuid4().hex[:12],
@@ -540,6 +711,7 @@ def restore_tar(
         rows=[p.to_row() for p in planned if p.in_archive],
     )
     report.counts["elapsed_ms"] = int((time.time() - started) * 1000)
+    report.counts["spool_total_bytes"] = reader.total_bytes
     return report
 
 
