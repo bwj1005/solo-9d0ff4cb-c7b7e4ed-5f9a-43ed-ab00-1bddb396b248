@@ -1,0 +1,21 @@
+.git
+.gitignore
+.venv
+venv
+__pycache__
+**/__pycache__
+*.pyc
+*.pyo
+.pytest_cache
+.tmp-*
+
+# 运行期数据（保留目录占位 .gitkeep）
+data/demo_target/*
+data/uploads/*
+data/reports/*
+!data/**/.gitkeep
+
+# 本地临时产物
+/tmp
+*.log
+.DS_Store

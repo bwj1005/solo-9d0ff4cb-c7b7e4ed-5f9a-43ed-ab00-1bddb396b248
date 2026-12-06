@@ -1,0 +1,100 @@
+{% extends "base.html" %}
+{% block title %}还原结果 · {{ report.tar_name }}{% endblock %}
+{% block content %}
+<div class="result-head">
+  <div>
+    <h1>还原完成，整批已提交</h1>
+    <p class="lead">归档 <code>{{ report.tar_name }}</code> 的全部条目已按大小写不敏感规则落盘到
+      <code>{{ report.target_root }}</code>。</p>
+  </div>
+  <div class="head-actions">
+    <a class="btn btn-secondary" href="{{ url_for('index') }}">返回恢复页</a>
+    <a class="btn btn-small" href="{{ url_for('report_view', rid=report.id) }}">报告固定链接</a>
+  </div>
+</div>
+
+<section class="card summary-card">
+  <div class="stat"><span class="stat-num">{{ report.counts.entries }}</span><span class="stat-label">归档条目</span></div>
+  <div class="stat"><span class="stat-num">{{ report.counts.files }}</span><span class="stat-label">普通文件</span></div>
+  <div class="stat"><span class="stat-num">{{ report.counts.dirs }}</span><span class="stat-label">目录</span></div>
+  <div class="stat"><span class="stat-num">{{ report.counts.symlinks }}</span><span class="stat-label">符号链接</span></div>
+  <div class="stat stat-ok"><span class="stat-num">{{ report.counts.merged }}</span><span class="stat-label">目录合用</span></div>
+  <div class="stat stat-warn"><span class="stat-num">{{ report.counts.relocated }}</span><span class="stat-label">撞名改位</span></div>
+  <div class="stat stat-link"><span class="stat-num">{{ report.counts.links_rewritten }}</span><span class="stat-label">链接重写</span></div>
+  <div class="stat stat-time"><span class="stat-num">{{ report.counts.elapsed_ms }}<small>ms</small></span><span class="stat-label">耗时</span></div>
+</section>
+
+<div class="notice notice-ok">
+  ✅ 规划校验通过、逐文件内容与链接校验通过；本批写入以日志方式提交，未覆盖目标盘任何已有路径。
+  报告 ID：<code>{{ report.id }}</code> · 时间：<code>{{ report.created_at }}</code>
+</div>
+
+<section class="card">
+  <h2>备份路径 → 实际落盘路径</h2>
+  <div class="table-wrap">
+  <table class="mapping-table">
+    <thead>
+      <tr>
+        <th style="width:26%">备份中的路径</th>
+        <th style="width:7%">类型</th>
+        <th style="width:11%">处置</th>
+        <th style="width:30%">实际落盘路径 / 新链接</th>
+        <th style="width:26%">说明</th>
+      </tr>
+    </thead>
+    <tbody>
+    {% for row in report.rows %}
+      <tr class="row-{{ row.disposition }} kind-row-{{ row.kind }}">
+        <td class="mono">
+          <span class="path-icon">
+            {% if row.kind == 'dir' %}📁{% elif row.kind == 'symlink' %}🔗{% else %}📄{% endif %}
+          </span>{{ row.archive_path }}
+        </td>
+        <td><span class="kind-tag kind-{{ row.kind }}">{{ row.kind_label }}</span></td>
+        <td><span class="disp-tag disp-{{ row.disposition }}">{{ row.disposition_label }}</span></td>
+        <td class="mono actual-cell">
+          <div class="actual-path">
+            <span class="arrow">⮕</span>{{ row.actual_rel }}
+          </div>
+          {% if row.kind == 'symlink' %}
+            <div class="link-rewrite">
+              <span class="old-link" title="归档内原始 link target">原目标：{{ row.old_link_target }}</span>
+              <span class="rewrite-arrow">→</span>
+              <span class="new-link" title="按目标实际路径重写后的相对链接">新指向：{{ row.new_link_target }}</span>
+            </div>
+          {% endif %}
+        </td>
+        <td class="note-cell">
+          {% if row.collision_with %}<div class="collision">撞名对象：<code>{{ row.collision_with }}</code></div>{% endif %}
+          {{ row.note }}
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</section>
+
+{% if tree %}
+<section class="card">
+  <h2>还原后目标盘目录（{{ tree|length }} 项，最多显示 500）</h2>
+  <div class="tree-box tree-box-compact">
+    <table class="tree-table">
+      <tbody>
+      {% for e in tree %}
+        <tr class="tree-row kind-{{ e.kind }}">
+          <td class="tree-path" style="padding-left: {{ (e.depth - 1) * 16 }}px">
+            {% if e.kind == 'dir' %}📁{% elif e.kind == 'symlink' %}🔗{% else %}📄{% endif %}
+            <span>{{ e.rel }}</span>
+          </td>
+          <td class="tree-size">{% if e.kind == 'file' %}{{ e.size }} B{% endif %}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endif %}
+
+<p class="back-link"><a href="{{ url_for('index') }}">← 继续还原另一个归档</a></p>
+{% endblock %}

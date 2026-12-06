@@ -1,0 +1,152 @@
+{% extends "base.html" %}
+{% block title %}上传 TAR 恢复 · Linux 备份恢复台{% endblock %}
+{% block content %}
+<section class="hero">
+  <h1>把 Linux TAR 备份还原到“不区分大小写”的共享盘</h1>
+  <p class="lead">
+    应用按 <code>casefold()</code> 对相对路径做大小写不敏感判重：
+    同名目录自动合用；文件 / 链接撞名时给新条目另找位置，
+    <strong>绝不覆盖目标旧文件</strong>；归档内大小写不同的文件全部保留；
+    相对符号链接会改写为目标文件的<strong>实际新路径</strong>。
+    链接目标不明或写入失败时，整批回滚、不生效。
+  </p>
+</section>
+
+<div class="grid-two">
+  <section class="card">
+    <h2>1. 上传备份包</h2>
+    <form method="post" action="{{ url_for('restore') }}" enctype="multipart/form-data"
+          class="upload-form" id="upload-form">
+      <label class="dropzone" id="dropzone" for="tar-input">
+        <input type="file" id="tar-input" name="tar" accept=".tar,.tar.gz,.tgz" required>
+        <span class="dz-icon">📦</span>
+        <span class="dz-title">点击选择或拖入 <code>.tar</code> / <code>.tar.gz</code></span>
+        <span class="dz-sub" id="file-label">支持目录、普通文件、指向归档内普通文件的相对符号链接</span>
+      </label>
+      <div class="form-actions">
+        <button type="submit" class="btn btn-primary" id="submit-btn">开始还原</button>
+        <span class="hint">上限 {{ settings.max_upload_bytes // 1024 // 1024 }} MB · 同目录还原串行加锁</span>
+      </div>
+    </form>
+
+    <h3>样包（仓库 <code>samples/packages/</code>）</h3>
+    <ul class="sample-list">
+      <li>
+        <code>case-collision.tar</code>
+        <span>撞名 + 目录合用 + 跨目录链接（配合“写入演示旧文件”效果最完整）</span>
+      </li>
+      <li>
+        <code>crossdir-links.tar</code>
+        <span>纯跨目录相对链接，链接指向深层/上层普通文件</span>
+      </li>
+      <li>
+        <code>bad-link.tar</code>
+        <span>含指向归档外/不存在目标的坏链接，用于验证整批失败</span>
+      </li>
+    </ul>
+  </section>
+
+  <section class="card">
+    <h2>2. 演示目标盘（还原前）</h2>
+    <div class="target-meta">
+      <code>{{ settings.restore_root }}</code>
+      <span class="badge {{ 'badge-ok' if seeded else 'badge-muted' }}">
+        {{ '已载入演示旧文件' if seeded else '尚无演示旧文件' }}
+      </span>
+    </div>
+    <div class="demo-actions">
+      <form method="post" action="{{ url_for('demo_seed') }}">
+        <button class="btn btn-secondary" type="submit">写入演示旧文件</button>
+      </form>
+      <form method="post" action="{{ url_for('demo_reset') }}"
+            onsubmit="return confirm('确定清空演示目录 {{ settings.restore_root }} 中的全部内容？');">
+        <button class="btn btn-danger-ghost" type="submit">清空演示目录</button>
+      </form>
+    </div>
+
+    <div class="tree-box">
+      {% if tree %}
+        <table class="tree-table">
+          <tbody>
+          {% for e in tree %}
+            <tr class="tree-row kind-{{ e.kind }}">
+              <td class="tree-path" style="padding-left: {{ (e.depth - 1) * 16 }}px">
+                {% if e.kind == 'dir' %}📁{% elif e.kind == 'symlink' %}🔗{% else %}📄{% endif %}
+                <span>{{ e.rel }}</span>
+                {% if e.kind == 'symlink' %}<em class="link-note">符号链接</em>{% endif %}
+              </td>
+              <td class="tree-size">{% if e.kind == 'file' %}{{ e.size }} B{% endif %}</td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      {% else %}
+        <p class="empty">目标目录为空。可先“写入演示旧文件”制造撞名场景。</p>
+      {% endif %}
+    </div>
+  </section>
+</div>
+
+{% if recent_reports %}
+<section class="card">
+  <h2>最近还原报告</h2>
+  <table class="plain-table">
+    <thead><tr><th>时间 (UTC)</th><th>归档</th><th>条目</th><th>状态</th><th></th></tr></thead>
+    <tbody>
+    {% for r in recent_reports %}
+      <tr>
+        <td class="nowrap">{{ r.created_at }}</td>
+        <td><code>{{ r.tar_name }}</code></td>
+        <td>{{ r.total_entries }}</td>
+        <td>
+          {% if r.status == 'committed' %}
+            <span class="badge badge-ok">已提交</span>
+          {% else %}
+            <span class="badge badge-fail">已回滚/失败</span>
+          {% endif %}
+        </td>
+        <td><a class="btn btn-small" href="{{ url_for('report_view', rid=r.id) }}">查看报告</a></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endif %}
+
+<section class="card rules-card">
+  <h2>判重与落盘规则</h2>
+  <ol class="rules">
+    <li><strong>判重键：</strong>相对路径逐段拼接后 <code>casefold()</code>，因此 <code>Report.txt</code>、<code>report.txt</code>、<code>REPORT.TXT</code> 视为同名。</li>
+    <li><strong>目录合用：</strong>CI 命中的双方都是目录时，归档目录映射到已有目录，子项路径前缀跟随实际目录。</li>
+    <li><strong>撞名让位：</strong>其余情况新条目改放到 <code>原名.restored-&lt;n&gt;扩展名</code>，编号在 CI 命名空间内递增，保证不与任何现有/本批路径冲突。</li>
+    <li><strong>旧文件保留：</strong>应用从不打开覆盖目标已有路径；种子旧文件与历史还原结果始终原样保留。</li>
+    <li><strong>链接重写：</strong>相对链接先按链接所在归档目录解析到归档内普通文件，再取该文件实际落盘路径，用 <code>os.path.relpath</code> 重算相对目标串。</li>
+    <li><strong>整批事务：</strong>先纯规划（零写入），再带日志写入并逐文件校验；任何错误逆序回滚本批新建内容。</li>
+  </ol>
+</section>
+
+<script>
+(function () {
+  var input = document.getElementById('tar-input');
+  var label = document.getElementById('file-label');
+  var dz = document.getElementById('dropzone');
+  input.addEventListener('change', function () {
+    if (input.files && input.files[0]) {
+      label.textContent = '已选择：' + input.files[0].name +
+        '（' + (input.files[0].size / 1024).toFixed(1) + ' KB）';
+    }
+  });
+  ['dragover', 'dragenter'].forEach(function (ev) {
+    dz.addEventListener(ev, function (e) { e.preventDefault(); dz.classList.add('drag'); });
+  });
+  ['dragleave', 'drop'].forEach(function (ev) {
+    dz.addEventListener(ev, function (e) { e.preventDefault(); dz.classList.remove('drag'); });
+  });
+  document.getElementById('upload-form').addEventListener('submit', function () {
+    var btn = document.getElementById('submit-btn');
+    btn.disabled = true;
+    btn.textContent = '还原中，请稍候…';
+  });
+})();
+</script>
+{% endblock %}

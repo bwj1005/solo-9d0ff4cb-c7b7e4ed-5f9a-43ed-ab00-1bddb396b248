@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}大小写不敏感备份还原{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div class="container topbar-inner">
+    <a class="brand" href="{{ url_for('index') }}">
+      <span class="brand-mark">Tar→CI</span>
+      <span class="brand-text">
+        <strong>Linux 备份恢复台</strong>
+        <small>大小写不敏感共享盘 · 撞名不改写 · 链接自动重指</small>
+      </span>
+    </a>
+    <nav class="topnav">
+      <a href="{{ url_for('index') }}">恢复页</a>
+      <a href="/healthz" target="_blank" rel="noopener">健康检查</a>
+    </nav>
+  </div>
+</header>
+
+<main class="container">
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% if messages %}
+      <div class="flashes">
+        {% for category, msg in messages %}
+          <div class="flash flash-{{ category }}">{{ msg }}</div>
+        {% endfor %}
+      </div>
+    {% endif %}
+  {% endwith %}
+
+  {% block content %}{% endblock %}
+</main>
+
+<footer class="footer">
+  <div class="container">
+    <span>演示目标目录：<code>{{ settings.restore_root }}</code></span>
+    <span>判重规则：路径 <code>casefold()</code> 后比较 · 整批规划 · 失败回滚</span>
+  </div>
+</footer>
+</body>
+</html>

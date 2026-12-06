@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# 运行期数据（保留目录占位）
+data/demo_target/*
+data/uploads/*
+data/reports/*
+!data/**/.gitkeep
+
+# 编辑器 / 系统
+.DS_Store
+*.swp
+*.log

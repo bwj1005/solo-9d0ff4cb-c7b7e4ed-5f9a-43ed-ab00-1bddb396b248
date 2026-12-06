@@ -1,0 +1,38 @@
+services:
+  web:
+    build: .
+    image: ci-case-insensitive-restore:latest
+    container_name: ci-restore-web
+    ports:
+      - "8000:8000"
+    environment:
+      # 容器内路径；与下方 ./data 卷对应，还原产物可直接在宿主机 data/ 查看
+      DATA_DIR: /app/data
+      RESTORE_ROOT: /app/data/demo_target
+      SECRET_KEY: ${SECRET_KEY:-demo-only-secret-change-me}
+      HOST: 0.0.0.0
+      PORT: "8000"
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=5).status==200 else 1)"
+      interval: 15s
+      timeout: 8s
+      retries: 5
+      start_period: 10s
+
+  # 可选：docker compose run --rm selftest
+  # 跑完全部 116 项引擎/HTTP/CLI 自测后退出；不随 `docker compose up` 启动。
+  selftest:
+    build: .
+    image: ci-case-insensitive-restore:latest
+    profiles: ["test"]
+    command: ["python", "-I", "scripts/selftest.py"]
+    volumes:
+      - ./:/app
+    working_dir: /app

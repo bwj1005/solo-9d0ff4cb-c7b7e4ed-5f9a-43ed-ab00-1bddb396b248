@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block title %}还原失败 · 整批未生效{% endblock %}
+{% block content %}
+<section class="card error-card">
+  <div class="error-icon">⛔</div>
+  <h1>还原失败，整批未生效</h1>
+
+  {% if report and report.error %}
+    {% set err = report.error %}
+    <p class="lead">归档 <code>{{ report.tar_name }}</code> 在
+      <strong>
+        {% if err.stage == 'plan' %}规划阶段（判重 / 链接校验，尚未写盘）
+        {% elif err.stage == 'apply' %}写入阶段（已自动回滚本批全部写入）
+        {% elif err.stage == 'rollback' %}回滚阶段（需人工检查）
+        {% else %}{{ err.stage }}{% endif %}
+      </strong>
+      失败。</p>
+    <div class="error-box">
+      <div><span class="error-label">错误类型</span><code>{{ err.type }}</code></div>
+      <div><span class="error-label">错误信息</span><span>{{ err.message }}</span></div>
+      {% if report.rollback_detail %}
+        <div><span class="error-label">回滚详情</span><span>{{ report.rollback_detail }}</span></div>
+      {% endif %}
+    </div>
+    <div class="notice notice-fail">
+      🔒 事务保证：规划阶段零写入；写入阶段的失败已按操作日志逆序删除本批新建的
+      文件、符号链接与空目录。目标盘中原有的旧文件与目录<strong>没有被覆盖或删除</strong>。
+      报告 ID：<code>{{ report.id }}</code>
+      {% if report.id %} · <a href="{{ url_for('report_view', rid=report.id) }}">查看失败报告</a>{% endif %}
+    </div>
+  {% else %}
+    <p class="lead">{{ message or '还原失败。' }}</p>
+    <div class="notice notice-fail">🔒 本次请求未产生还原结果；请检查归档格式后重试。</div>
+  {% endif %}
+
+  <div class="form-actions">
+    <a class="btn btn-primary" href="{{ url_for('index') }}">返回恢复页重试</a>
+  </div>
+
+  <details class="help-details">
+    <summary>可以这样验证“链接目标不明 → 整批不生效”</summary>
+    <ol>
+      <li>先点“写入演示旧文件”，再上传仓库自带的 <code>samples/packages/bad-link.tar</code>。</li>
+      <li>页面应显示本错误页，提示某个符号链接的目标不是归档内普通文件。</li>
+      <li>返回首页查看目标目录：不会出现该包中的 <code>ok.txt</code>、<code>links/</code> 等任何条目（旧文件仍在）。</li>
+    </ol>
+  </details>
+</section>
+{% endblock %}
